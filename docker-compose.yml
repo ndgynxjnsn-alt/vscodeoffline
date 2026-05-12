@@ -10,6 +10,9 @@ services:
       - 1.1.1.1
     volumes:
       - ./artifacts/:/artifacts/
+      # Optional: drop a marketplace-shaped tree here and vscsync will merge it
+      # into ./artifacts/ on startup (highest semver per extension wins).
+      #- ./artifacts-import/:/artifacts-import/:ro
     environment:
       - SYNCARGS=--check-specified-extensions --update-extensions
       # Enable to sync all extensions

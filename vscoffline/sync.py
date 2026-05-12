@@ -16,10 +16,12 @@ from platform import release
 import logging as log
 from pytimeparse.timeparse import timeparse
 import vsc
+import ingest
 from distutils.dir_util import create_tree
 from requests.adapters import HTTPAdapter, Retry
 
 LINUX_X64_TARGET = "linux-x64"
+ARTIFACT_IMPORT_DIR = "/artifacts-import"
 
 
 class VSCUpdateDefinition(object):
@@ -803,6 +805,10 @@ if __name__ == '__main__':
             backoff_factor=0.1,
             status_forcelist=[ 500, 502, 503, 504 ])
     session.mount('https://', HTTPAdapter(max_retries=retries))
+
+    if os.path.isdir(ARTIFACT_IMPORT_DIR):
+        log.info(f'Merging extensions from {ARTIFACT_IMPORT_DIR}')
+        ingest.merge_import_dir(ARTIFACT_IMPORT_DIR, os.path.abspath(config.artifactdir))
 
     while True:
         versions = []

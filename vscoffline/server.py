@@ -1,4 +1,4 @@
-import os, sys, time, json, glob, html
+import os, sys, time, json, glob, html, tempfile
 import falcon
 from distutils.version import LooseVersion
 import logging as log
@@ -7,6 +7,9 @@ from watchdog.observers.polling import PollingObserver
 from watchdog.events import FileSystemEventHandler
 from threading import Event, Thread
 import vsc
+import ingest
+
+MAX_UPLOAD_BYTES = 300 * 1024 * 1024
 
 
 class VSCUpdater(object):
@@ -359,6 +362,58 @@ header { border-bottom: 1px solid #ccc; padding-bottom: .5rem; margin-bottom: 1r
 .detail-header img { width: 96px; height: 96px; object-fit: contain; }
 dl { display: grid; grid-template-columns: max-content 1fr; gap: .25rem 1rem; }
 dt { font-weight: bold; }
+#dropzone { border: 2px dashed #999; padding: 1.25rem; margin: 1rem 0;
+            text-align: center; color: #555; border-radius: 6px; }
+#dropzone.drag { border-color: #2a7; background: #f4fff7; color: #2a7; }
+#dropzone.busy { opacity: .6; pointer-events: none; }
+#dropstatus { margin-top: .5rem; font-size: .9rem; }
+#dropstatus.error { color: #c33; }
+#dropstatus.ok { color: #2a7; }
+"""
+
+DROPZONE_HTML = """
+<div id="dropzone">
+  Drop a <code>.vsix</code> here to publish it to the gallery.
+  <div id="dropstatus"></div>
+</div>
+<script>
+(function() {
+  var dz = document.getElementById('dropzone');
+  var st = document.getElementById('dropstatus');
+  function show(msg, cls) { st.textContent = msg; st.className = cls || ''; }
+  ['dragenter','dragover'].forEach(function(ev) {
+    dz.addEventListener(ev, function(e) { e.preventDefault(); dz.classList.add('drag'); });
+  });
+  ['dragleave','drop'].forEach(function(ev) {
+    dz.addEventListener(ev, function(e) { e.preventDefault(); dz.classList.remove('drag'); });
+  });
+  dz.addEventListener('drop', async function(e) {
+    var file = e.dataTransfer.files && e.dataTransfer.files[0];
+    if (!file) return;
+    if (!/\\.vsix$/i.test(file.name)) { show('Only .vsix files accepted', 'error'); return; }
+    dz.classList.add('busy');
+    show('Uploading ' + file.name + '...');
+    try {
+      var resp = await fetch('/upload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream', 'X-Filename': file.name },
+        body: file
+      });
+      var body = await resp.json().catch(function() { return {}; });
+      if (resp.ok) {
+        show('Published ' + body.identity + ' ' + body.version, 'ok');
+        setTimeout(function() { location.reload(); }, 800);
+      } else {
+        show('Upload failed: ' + (body.error || resp.status), 'error');
+      }
+    } catch (err) {
+      show('Upload failed: ' + err.message, 'error');
+    } finally {
+      dz.classList.remove('busy');
+    }
+  });
+})();
+</script>
 """
 
 
@@ -413,6 +468,7 @@ class VSCIndex(object):
 <p>{len(items)} extensions &middot; <a href="/browse?path=extensions">Browse Extensions</a></p>
 </header>
 <main>
+{DROPZONE_HTML}
 <ul class="grid">
 {tiles}
 </ul>
@@ -516,6 +572,65 @@ class VSCExtensionDetail(object):
 </body>
 </html>"""
 
+class VSCExtensionUpload(object):
+
+    def __init__(self, gallery):
+        self.gallery = gallery
+
+    def on_post(self, req, resp):
+        tmp_path = None
+        try:
+            tmp_path = self._spool_to_disk(req.bounded_stream)
+            identity, version = ingest.ingest_vsix(tmp_path, vsc.ARTIFACTS_EXTENSIONS)
+            ingest.prune_to_latest(os.path.join(vsc.ARTIFACTS_EXTENSIONS, identity))
+            self.gallery.update_state()
+            log.info(f'Accepted upload {identity}@{version}')
+            resp.status = falcon.HTTP_200
+            resp.media = {'identity': identity, 'version': version}
+        except ingest.IngestError as e:
+            log.warning(f'Upload rejected: {e}')
+            resp.status = falcon.HTTP_400
+            resp.media = {'error': str(e)}
+        except Exception as e:
+            log.exception('Upload failed')
+            resp.status = falcon.HTTP_500
+            resp.media = {'error': str(e)}
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    def _spool_to_disk(self, stream):
+        fd, path = tempfile.mkstemp(suffix='.vsix')
+        total = 0
+        try:
+            with os.fdopen(fd, 'wb') as out:
+                while True:
+                    chunk = stream.read(1 << 16)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_UPLOAD_BYTES:
+                        raise ingest.IngestError(
+                            f'Upload exceeds {MAX_UPLOAD_BYTES // (1024*1024)} MiB limit')
+                    out.write(chunk)
+        except Exception:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            raise
+        if total == 0:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            raise ingest.IngestError('Empty upload')
+        return path
+
+
 class VSCDirectoryBrowse(object):
 
     def __init__(self, root):
@@ -585,6 +700,7 @@ application.add_route('/_apis/public/gallery/extensionquery', vscgallery)
 application.add_route('/browse', VSCDirectoryBrowse(vsc.ARTIFACTS))
 application.add_route('/', VSCIndex(vscgallery))
 application.add_route('/extension/{identity}', VSCExtensionDetail(vscgallery))
+application.add_route('/upload', VSCExtensionUpload(vscgallery))
 application.add_static_route('/artifacts/', '/artifacts/')
 
 if __name__ == '__main__':
