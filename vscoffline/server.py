@@ -1,4 +1,4 @@
-import os, sys, time, json, glob
+import os, sys, time, json, glob, html
 import falcon
 from distutils.version import LooseVersion
 import logging as log
@@ -345,16 +345,176 @@ class VSCGallery(object):
         }
         return result
 
+PAGE_STYLE = """
+body { font-family: sans-serif; margin: 0; padding: 1rem 2rem; }
+header { border-bottom: 1px solid #ccc; padding-bottom: .5rem; margin-bottom: 1rem; }
+.grid { list-style: none; padding: 0; display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 1rem; }
+.tile { border: 1px solid #ccc; padding: .75rem; }
+.tile a { text-decoration: none; color: inherit; display: block; }
+.tile img { width: 48px; height: 48px; object-fit: contain; }
+.tile h3 { margin: .25rem 0; font-size: 1rem; }
+.tile p { margin: .15rem 0; font-size: .85rem; color: #555; }
+.detail-header { display: flex; gap: 1rem; align-items: flex-start; }
+.detail-header img { width: 96px; height: 96px; object-fit: contain; }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: .25rem 1rem; }
+dt { font-weight: bold; }
+"""
+
+
+def _publisher_name(ext):
+    pub = ext.get('publisher') or {}
+    return pub.get('displayName') or pub.get('publisherName') or ''
+
+
+def _asset_source(ext, asset_type):
+    """Return a browser-relative path to a versioned asset on disk.
+
+    Why: source URLs are stamped with vsc.URLROOT (the VS Code updater host)
+    so the desktop client can follow DNS to us. Browsers don't get that
+    redirection, so we strip the host and only keep the /artifacts/... path.
+    """
+    for v in ext.get('versions') or []:
+        for f in v.get('files') or []:
+            if f.get('assetType') != asset_type:
+                continue
+            source = f.get('source') or ''
+            if source.startswith(vsc.URLROOT):
+                source = source[len(vsc.URLROOT):]
+            return source
+    return ''
+
+
 class VSCIndex(object):
 
-    def __init__(self):
-        pass
+    def __init__(self, gallery):
+        self.gallery = gallery
 
     def on_get(self, req, resp):
-        resp.content_type = 'text/html'
-        with open('/opt/vscoffline/vscgallery/content/index.html', 'r') as f:
-            resp.text = f.read()
+        items = sorted(
+            self.gallery.extensions.values(),
+            key=lambda e: e.get('stats', {}).get('install', 0),
+            reverse=True,
+        )
+        tiles = '\n'.join(self._tile(ext) for ext in items)
+        if not tiles:
+            tiles = '<li>No extensions available yet.</li>'
+        resp.content_type = 'text/html; charset=utf-8'
+        resp.text = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Open VSX Hub (offline)</title>
+<style>{PAGE_STYLE}</style>
+</head>
+<body>
+<header>
+<h1>Open VSX Hub (offline)</h1>
+<p>{len(items)} extensions &middot; <a href="/browse?path=extensions">Browse Extensions</a></p>
+</header>
+<main>
+<ul class="grid">
+{tiles}
+</ul>
+</main>
+</body>
+</html>"""
         resp.status = falcon.HTTP_200
+
+    def _tile(self, ext):
+        identity = ext.get('identity', '')
+        display = html.escape(ext.get('displayName') or identity)
+        publisher = html.escape(_publisher_name(ext))
+        desc = html.escape(ext.get('shortDescription') or '')
+        installs = ext.get('stats', {}).get('install', 0)
+        rating = ext.get('stats', {}).get('averagerating', 0)
+        icon = _asset_source(ext, 'Microsoft.VisualStudio.Services.Icons.Default')
+        link = '/extension/' + html.escape(identity, quote=True)
+        icon_html = f'<img src="{html.escape(icon, quote=True)}" alt="">' if icon else ''
+        return f"""<li class="tile"><a href="{link}">
+{icon_html}
+<h3>{display}</h3>
+<p>{publisher}</p>
+<p>{desc}</p>
+<p>{installs:,} installs &middot; &#9733; {rating:.1f}</p>
+</a></li>"""
+
+
+class VSCExtensionDetail(object):
+
+    def __init__(self, gallery):
+        self.gallery = gallery
+
+    def on_get(self, req, resp, identity):
+        ext = self.gallery.extensions.get(identity)
+        resp.content_type = 'text/html; charset=utf-8'
+        if not ext:
+            resp.status = falcon.HTTP_404
+            resp.text = f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Not found</title>
+<style>{PAGE_STYLE}</style></head>
+<body><a href="/">&larr; Back</a><p>Extension {html.escape(identity)} not found.</p></body></html>"""
+            return
+        resp.status = falcon.HTTP_200
+        resp.text = self._render(ext)
+
+    def _render(self, ext):
+        identity = ext.get('identity', '')
+        display = html.escape(ext.get('displayName') or identity)
+        publisher = html.escape(_publisher_name(ext))
+        desc = html.escape(ext.get('shortDescription') or '')
+        first = (ext.get('versions') or [{}])[0]
+        version = html.escape(first.get('version') or '')
+        last_updated = html.escape(first.get('lastUpdated') or '')
+        installs = ext.get('stats', {}).get('install', 0)
+        rating = ext.get('stats', {}).get('averagerating', 0)
+        icon = _asset_source(ext, 'Microsoft.VisualStudio.Services.Icons.Default')
+        readme = _asset_source(ext, 'Microsoft.VisualStudio.Services.Content.Details')
+        categories = ', '.join(html.escape(c) for c in ext.get('categories') or [])
+        tags = ', '.join(html.escape(t) for t in ext.get('tags') or [])
+        icon_html = f'<img src="{html.escape(icon, quote=True)}" alt="">' if icon else ''
+        install_href = 'vscode:extension/' + html.escape(identity, quote=True)
+        install_html = f'<p><a href="{install_href}">Install Extension</a></p>' if identity else ''
+        readme_html = (
+            f'<p><a href="{html.escape(readme, quote=True)}">View README</a></p>'
+            if readme else ''
+        )
+        rows = [
+            ('Identity', html.escape(identity)),
+            ('Version', version),
+            ('Last updated', last_updated),
+            ('Installs', f'{installs:,}'),
+            ('Rating', f'&#9733; {rating:.2f}'),
+        ]
+        if categories:
+            rows.append(('Categories', categories))
+        if tags:
+            rows.append(('Tags', tags))
+        dl = '\n'.join(f'<dt>{k}</dt><dd>{v}</dd>' for k, v in rows)
+        return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>{display} - Open VSX Hub (offline)</title>
+<style>{PAGE_STYLE}</style>
+</head>
+<body>
+<p><a href="/">&larr; Back to extensions</a></p>
+<header class="detail-header">
+{icon_html}
+<div>
+<h1>{display}</h1>
+<p>by {publisher}</p>
+<p>{desc}</p>
+</div>
+</header>
+<main>
+<dl>{dl}</dl>
+{install_html}
+{readme_html}
+</main>
+</body>
+</html>"""
 
 class VSCDirectoryBrowse(object):
 
@@ -423,7 +583,8 @@ application.add_route('/extensions/workspaceRecommendations.json.gz', VSCRecomme
 application.add_route('/extensions/marketplace.json', VSCMalicious())
 application.add_route('/_apis/public/gallery/extensionquery', vscgallery)
 application.add_route('/browse', VSCDirectoryBrowse(vsc.ARTIFACTS))
-application.add_route('/', VSCIndex())
+application.add_route('/', VSCIndex(vscgallery))
+application.add_route('/extension/{identity}', VSCExtensionDetail(vscgallery))
 application.add_static_route('/artifacts/', '/artifacts/')
 
 if __name__ == '__main__':

@@ -5,6 +5,7 @@ import argparse
 import requests
 import pathlib
 import hashlib
+import shutil
 import uuid
 import logging
 import json
@@ -17,6 +18,8 @@ from pytimeparse.timeparse import timeparse
 import vsc
 from distutils.dir_util import create_tree
 from requests.adapters import HTTPAdapter, Retry
+
+LINUX_X64_TARGET = "linux-x64"
 
 
 class VSCUpdateDefinition(object):
@@ -327,9 +330,63 @@ class VSCExtensionDefinition(object):
     def set_recommended(self):
         self.recommended = True
 
+    def filter_to_linux_x64(self):
+        """Drop versions that are not Linux x64 or universal (no targetPlatform).
+
+        At this stage `self.versions` is a list of raw dicts from the
+        marketplace API. Universal extensions don't carry a targetPlatform
+        key and run on any platform, so we keep them too.
+        """
+        self.versions = [
+            v for v in self.versions
+            if v.get('targetPlatform', '') in ('', LINUX_X64_TARGET)
+        ]
+
     def __repr__(self):
         strs = f"<{self.__class__.__name__}> {self.identity} ({self.extensionId}) - Version: {self.version()}"
         return strs
+
+
+def prune_old_versions(extensions_dir):
+    """Delete extension version directories on disk that aren't current.
+
+    For each extension under `extensions_dir`, read its `latest.json` and
+    remove version subdirectories whose version isn't represented in
+    that manifest. Within kept version directories, also prune target
+    platform subdirectories that aren't in the manifest (e.g. leftover
+    darwin-x64 builds from an earlier sync).
+    """
+    if not os.path.isdir(extensions_dir):
+        return
+    for identity in os.listdir(extensions_dir):
+        ext_dir = os.path.join(extensions_dir, identity)
+        if not os.path.isdir(ext_dir):
+            continue
+        latest = vsc.Utility.load_json(os.path.join(ext_dir, 'latest.json'))
+        if not latest or not isinstance(latest, dict) or not latest.get('versions'):
+            continue
+        keep_platforms = {}
+        for v in latest['versions']:
+            ver = v.get('version')
+            if not ver:
+                continue
+            keep_platforms.setdefault(ver, set()).add(v.get('targetPlatform', ''))
+        for entry in os.listdir(ext_dir):
+            entry_path = os.path.join(ext_dir, entry)
+            if not os.path.isdir(entry_path):
+                continue
+            if entry not in keep_platforms:
+                log.info(f'Pruning old version {identity}/{entry}')
+                shutil.rmtree(entry_path)
+                continue
+            allowed = keep_platforms[entry]
+            for sub in os.listdir(entry_path):
+                sub_path = os.path.join(entry_path, sub)
+                if not os.path.isdir(sub_path):
+                    continue
+                if sub not in allowed:
+                    log.info(f'Pruning old platform {identity}/{entry}/{sub}')
+                    shutil.rmtree(sub_path)
 
 
 class VSCUpdates(object):
@@ -776,6 +833,11 @@ if __name__ == '__main__':
             specified = mp.get_specified(specifiedpath)
             if specified:
                 for item in specified:
+                    item.filter_to_linux_x64()
+                    if not item.versions:
+                        log.info(
+                            f'Skipping {item.identity}: no Linux x64 build available')
+                        continue
                     log.info(item)
                     extensions[item.identity] = item
 
@@ -825,9 +887,16 @@ if __name__ == '__main__':
                 count = count + 1
 
             for bonusextension in bonus:
+                bonusextension.filter_to_linux_x64()
+                if not bonusextension.versions:
+                    log.debug(
+                        f'Skipping bonus {bonusextension.identity}: no Linux x64 build available')
+                    continue
                 log.debug(f'Processing Embedded Extension: {bonusextension}')
                 bonusextension.download_assets(config.artifactdir_extensions, session)
                 bonusextension.save_state(config.artifactdir_extensions)
+
+            prune_old_versions(config.artifactdir_extensions)
 
         # Check if we did anything
         if config.checkbinaries or config.checkextensions or config.updatebinaries or config.updateextensions or config.updatemalicious or config.checkspecified or config.checkinsider:

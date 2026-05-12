@@ -11,7 +11,7 @@ services:
     volumes:
       - ./artifacts/:/artifacts/
     environment:
-      - SYNCARGS=--sync
+      - SYNCARGS=--check-specified-extensions --update-extensions
       # Enable to sync all extensions
       #- SYNCARGS=--syncall
       # Enable a logfile
